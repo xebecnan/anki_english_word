@@ -13,18 +13,30 @@
 
 ## 工作原理
 
+流程拆成两个独立阶段（决策背景见 `docs/adr/0001-准备与导入两阶段拆分.md`）：
+
 ```
-wordlist.yaml → LLM API (可配置 provider) → 单词释义(JSON)
-                   ↓
-              有道/Google TTS → 发音(MP3)
-                   ↓
-              Anki-Connect → Anki 卡片
+wordlist.yaml ──► 【准备阶段】（无需 Anki，词条级并发）
+                    ├─ LLM API (可配置 provider) → 单词释义
+                    ├─ 有道/Google TTS → 发音(MP3)
+                    └─ 离线构建卡片字段 → new_info/ 中间产物
+                              │  {"raw": LLM原始输出, "cards": [构好的卡片]}
+                              ▼
+                 【导入阶段】（需要 Anki，纯搬运，零 LLM/零构建）
+                    ├─ 上传音频到 Anki 媒体库
+                    ├─ addNote（allowDuplicate=false 查重兜底）
+                    └─ 归档到 archived/ 并删除本地 mp3
 ```
 
-1. 从 `wordlist.yaml` 读取待处理的单词列表
-2. 调用 LLM API 获取单词的详细信息（释义、音标、5个例句）
-3. 从有道词典或 Google TTS 下载单词发音
-4. 通过 Anki-Connect API 将音频和卡片信息上传到 Anki
+1. **准备**：从 `wordlist.yaml` 读取词条，取释义、下载发音、离线构建完整卡片字段
+   （音频引用的媒体文件名是确定性的 `_EAUTO_<word>.mp3`，所以不连 Anki 也能构卡），
+   产出存入 `new_info/`。释义与音频齐备即「就绪」
+2. **导入**：Anki 在线时批量搬运就绪词条；Anki 离线时提示就绪数量后正常退出
+3. **一条龙**：默认命令两段都跑——已就绪的词条准备时自动跳过，所以
+   「空闲时跑一次（Anki 关着）只做准备，课用时再跑一次（Anki 开着）秒级批量导入」
+
+失败词条留在 `new_info/`，重跑自动续作；插卡成功但归档前崩溃的词条
+重跑时靠查重拦截，不会重复建卡。
 
 ## 安装
 
@@ -181,16 +193,25 @@ python main.py
 用 `pip install -e .` 安装后可直接用 `anki-english-word` 命令代替 `python main.py`，参数一致。
 
 ```bash
-# 完整流程：生成释义、下载发音、添加卡片
+# 一条龙（默认）：先准备，Anki 在线则接着导入；离线则提示就绪数后退出
 python main.py
 
-# 只获取单词释义（不添加卡片）
+# 只准备（空闲时跑，Anki 关着也没关系）
+python main.py --prepare
+
+# 只导入就绪词条（Anki 打开后跑，秒级完成）
+python main.py --import
+
+# 指定准备阶段并发数（默认取 config 的 prepare.workers，缺省 4）
+python main.py --workers 6
+
+# 只获取单词释义并构卡（不下载发音，词条保持未就绪）
 python main.py -i
 
 # 只下载发音
 python main.py -s
 
-# 下载并上传发音到 Anki
+# 下载并上传发音到 Anki（维护命令，需要 Anki）
 python main.py -S
 
 # 强制重新处理（跳过已存在的单词）
@@ -218,12 +239,15 @@ python main.py -r complaint --youdao
 
 | 参数 | 说明 |
 |------|------|
+| `--prepare` | 只运行准备阶段（不探测 Anki；空闲时跑这个） |
+| `--import` | 只导入已就绪词条（需要 Anki 在线） |
+| `--workers N` | 准备阶段并发数（默认 config `prepare.workers`，缺省 4） |
 | `-f, --force` | 强制重新获取已存在单词的信息 |
-| `-s, --sound-only` | 只获取发音，不生成释义和添加卡片 |
-| `-S, --store-sound` | 获取发音并上传到 Anki |
+| `-s, --sound-only` | 只下载发音到本地缓存（不连 Anki） |
+| `-S, --store-sound` | 获取发音并上传到 Anki（维护命令，需要 Anki） |
 | `-g, --google-sound` | 使用 Google TTS 获取发音（默认使用有道） |
-| `-i, --info-only` | 只获取单词释义，不添加卡片 |
-| `-c, --compare` | 单词辨析模式 |
+| `-i, --info-only` | 只取释义并构卡，不下载发音（词条保持未就绪） |
+| `-c, --compare` | 只处理辨析组（一条龙：先准备再导入） |
 | `-r, --refetch-sound WORD` | 重取指定单词的发音并覆盖 Anki 媒体库（默认 gTTS，用于修复念错的发音） |
 | `--youdao` | 配合 `-r` 使用有道发音 |
 
@@ -263,8 +287,13 @@ python main.py -r complaint --youdao
 
 ```
 .
-├── main.py                      # 主程序
+├── main.py                      # CLI 入口与流程编排
+├── prepare.py                   # 准备阶段（无需 Anki：LLM 释义 + 发音 + 离线构卡）
+├── import_cards.py              # 导入阶段（需要 Anki：上传音频 + addNote + 归档）
+├── anki_client.py               # AnkiConnect 客户端封装
 ├── llm.py                       # LLM 访问模块（配置加载 + OpenAI 兼容客户端）
+├── GLOSSARY.md                  # 领域术语表（准备/就绪/导入/词条等）
+├── docs/adr/                    # 架构决策记录
 ├── pyproject.toml               # 项目元数据与依赖声明（pip install -e . 的入口）
 ├── anki.bat                     # Windows 便捷启动脚本（调用 .venv 中的命令行入口）
 ├── prompt_1.txt                 # AI 提示词模板（名词）
@@ -277,13 +306,15 @@ python main.py -r complaint --youdao
 ├── wordlist.yaml.example        # 单词列表示例
 ├── wordlist.yaml                # 单词列表（参考 example 创建）
 ├── sound/                       # 音频缓存目录（运行时生成）
-├── new_info/                    # 待添加的单词信息（运行时生成）
-└── archived/                    # 已添加到 Anki 的单词归档（运行时生成）
+├── new_info/                    # 就绪待导入词条的中间产物（运行时生成）
+└── archived/                    # 已导入 Anki 的词条归档（运行时生成）
 ```
 
 ## 注意事项
 
-1. **Anki 必须运行**: 程序通过 Anki-Connect 与 Anki 通信，请确保 Anki 正在运行且已安装 Anki-Connect 插件
+1. **Anki 只在导入时需要**: 准备阶段（`--prepare` / Anki 离线时的默认流程）完全
+   不需要 Anki；只有导入（默认流程检测到 Anki 在线，或显式 `--import`）才需要
+   Anki 运行且已安装 Anki-Connect 插件
 
 2. **牌组名称**: 默认添加到 `English::Arnan's English Sentences` 牌组，可在 `main.py` 中修改 `deck_name` 变量
 

@@ -22,7 +22,7 @@ import base64
 import os
 import requests
 
-import main  # 复用下载逻辑（有道 → gTTS 兜底、代理配置）与路径函数
+import prepare  # 复用下载逻辑（有道 → gTTS 兜底、代理配置）与路径函数
 
 ANKI_URL = 'http://localhost:8765'
 
@@ -72,8 +72,8 @@ def fix_word(word):
         return 'copied'
 
     # 彻底缺失：走项目的下载流程（有道优先，gTTS 兜底），落地到 sound/ 再上传
-    filepath = main.get_mp3_path_for_word(word)
-    main.download_mp3_for_word(word, 'en', use_google_sound=False)
+    filepath = prepare.get_mp3_path_for_word(word)
+    prepare.download_mp3_for_word(word, 'en', use_google_sound=False)
     with open(filepath, 'rb') as f:
         content = f.read()
     upload_bytes(target, content)

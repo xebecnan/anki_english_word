@@ -45,3 +45,9 @@ llm:
 proxies:
   http: http://localhost:8123
   https: http://localhost:8123
+
+# 准备阶段并发数：词条级并发跑「取释义 → 下载发音 → 构卡」，
+# 瓶颈是 LLM 调用（单次可达 120s），并发把它并行化。
+# LLM 端点有排队波动，保守起步；CLI --workers N 可临时覆盖
+prepare:
+  workers: 4
