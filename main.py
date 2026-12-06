@@ -17,6 +17,11 @@ import argparse
 import os
 import sys
 
+# 命令行入口（anki-english-word.exe）走 pip editable 安装的静态模块映射，
+# 安装后新增的同级模块（prepare/anki_client 等）不在映射里会 ModuleNotFoundError；
+# 把本文件所在目录（项目根）插到 sys.path 最前，保证无论入口怎么启动都能找到同级模块
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 import anki_client
 import import_cards
 import prepare
