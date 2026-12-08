@@ -23,9 +23,14 @@ import prepare
 
 
 def local_path_for_media(media_name):
-    """由媒体文件名反推本地缓存路径（sound/<basename>）"""
-    basename = media_name[len(EAUTO_PREFIX):] if media_name.startswith(EAUTO_PREFIX) else media_name
-    return os.path.join('sound', basename)
+    """由媒体文件名反推本地缓存路径（sound/<basename>）
+
+    媒体名统一小写（见 ADR 0002），而本地缓存仍按 sanitize_name 保留原始大小写，
+    所以先试小写路径，不存在再回退——否则含大写字母的词条会反推不到本地音频。
+    """
+    basename = media_name[len(EAUTO_PREFIX):] if media_name.lower().startswith(EAUTO_PREFIX) else media_name
+    lower_path = os.path.join('sound', basename.lower())
+    return lower_path if os.path.exists(lower_path) else os.path.join('sound', basename)
 
 
 def is_word_ready(word):

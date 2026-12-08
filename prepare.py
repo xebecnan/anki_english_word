@@ -8,9 +8,10 @@
 - 辨析组：new_info/compare_<w1_w2_...>，结构同上（raw = 整组例句数据）
 
 为什么卡片字段在准备阶段就构建好：卡片里要写 [sound:文件名] 引用，
-构建必须先于上传；而媒体文件名是确定性的（_EAUTO_ 前缀 + sanitize_name），
+构建必须先于上传；而媒体文件名是确定性的（_eauto_ 前缀 + sanitize_name + 小写），
 所以离线就能 100% 构建，导入阶段只剩「上传 + addNote + 归档」的纯搬运。
-决策背景见 docs/adr/0001-准备与导入两阶段拆分.md
+决策背景见 docs/adr/0001-准备与导入两阶段拆分.md；
+为什么必须全小写见 docs/adr/0002-媒体引用必须与磁盘文件名逐字符一致.md
 
 并发模型：词条级 ThreadPoolExecutor——普通词条一个任务、辨析组一个任务，
 worker 内串行执行该词条的「LLM → 下载发音 → 构卡」。瓶颈是 LLM 调用
@@ -29,6 +30,7 @@ import requests
 import yaml
 from gtts import gTTS
 
+import anki_client  # 只为媒体命名的唯一定义（EAUTO_PREFIX）；导入不代表需要 Anki 在线
 import llm
 
 # 启动即加载配置并构建 LLM 客户端；配置缺失/非法时打印原因并退出。
@@ -381,8 +383,13 @@ def load_word_entry(path):
 # ------------------------------------------------------------
 # 离线构卡：音频引用固定为确定性媒体文件名，不依赖 Anki 在线
 def word_audio_name(word):
-    """词条音频在媒体库中的文件名（卡片 [sound:...] 引用与导入上传共用）"""
-    return '_EAUTO_' + os.path.basename(get_mp3_path_for_word(word))
+    """词条音频在媒体库中的文件名（卡片 [sound:...] 引用与导入上传共用）
+
+    为什么整体小写、前缀取自 anki_client：Anki 会把新增媒体名小写化，而 iOS
+    大小写敏感，名字差一个大小写就等于文件不存在（见 docs/adr/0002）。
+    前缀只在这一处定义，避免 prepare 与 anki_client 两处常量各自漂移。
+    """
+    return anki_client.EAUTO_PREFIX + os.path.basename(get_mp3_path_for_word(word)).lower()
 
 
 def build_anki_card(word, word_type, raw):

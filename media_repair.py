@@ -1,0 +1,299 @@
+# coding: utf-8
+"""Anki 媒体库审计与引用修复
+
+为什么需要它（详见 docs/adr/0002）：
+Anki 会把新加入媒体库的文件名整体小写化，而本项目离线构卡时写进字段的是
+大写前缀 `_EAUTO_`（现已统一改为 `_eauto_`）。Windows 大小写不敏感，所以 PC 上
+一切正常；iOS 大小写敏感，
+于是这批卡的音频「文件在、名字对不上」，表现成音频不存在、且怎么同步都救不回来
+（媒体层面没有缺失，缺的是引用文本的精确匹配）。
+
+因此判断有没有问题、以及修复，都只能以 Anki 的实际状态为准：
+媒体库目录里真实存在哪些文件名（磁盘）、卡片里真实引用了哪些文件名（字段）。
+不能靠「文件名 = 词条派生」反推，也不能靠 archived/ 里的历史记录。
+
+audit 只读；fix 默认也是只读（打印计划），必须 --apply 才写。
+"""
+import argparse
+import re
+import sys
+
+import anki_client
+
+# `[sound:xxx.mp3]` 是 Anki 唯一的音频引用语法；本项目所有模型的音频都用它，
+# 而且引用位置不统一（普通/名词模型在 Audio 字段，辨析组嵌在 Back Extra 的 HTML 里），
+# 所以这里不分字段、不分模型地全量扫，避免漏掉某种模板
+SOUND_REF_RE = re.compile(r'\[sound:([^\]\n]+)\]')
+
+# 本项目用到的模型（prepare.py 的硬编码）。仅在 re: 查询不可用时用于兜底搜索
+PROJECT_MODELS = ['ShuffledCloze', '基础', '填空题']
+
+MAX_LIST = 40
+
+
+# ------------------------------------------------------------
+# 读取：把 Anki 的实际状态拉下来
+def media_names(pattern='*'):
+    """媒体库目录里的真实文件名（按磁盘内容，不看 DB）"""
+    return anki_client._post('getMediaFilesNames', {'pattern': pattern}) or []
+
+
+def find_notes(query):
+    return anki_client._post('findNotes', {'query': query}) or []
+
+
+def find_notes_with_sound():
+    """找出引用了音频的卡片，返回 (note_ids, 实际生效的查询)
+
+    不同 Anki 版本支持的搜索语法不一致，`re:` 是较新版本才有的；
+    老版本只能按模型名逐个搜再合并。这里逐级降级，并把用了哪个查询打印出来，
+    免得「查询写错导致 0 结果」被误读成「没有卡片引用音频」。
+    """
+    tried = []
+    re_query = r're:\[sound:'
+    try:
+        ids = find_notes(re_query)
+        tried.append((re_query, len(ids)))
+        if ids:
+            return ids, re_query
+    except RuntimeError as e:
+        tried.append((re_query, f'不支持: {e}'))
+
+    ids = []
+    for model in PROJECT_MODELS:
+        query = f'note:{model}'
+        try:
+            found = find_notes(query)
+            tried.append((query, len(found)))
+            ids.extend(found)
+        except RuntimeError as e:
+            tried.append((query, f'失败: {e}'))
+
+    ids = list(dict.fromkeys(ids))
+    print('搜索方式试探: ' + ', '.join(f'{q} → {n}' for q, n in tried))
+    return ids, ('note:* 合并' if ids else None)
+
+
+def notes_info(ids, chunk=200):
+    out = []
+    for i in range(0, len(ids), chunk):
+        out.extend(anki_client._post('notesInfo', {'notes': ids[i:i + chunk]}) or [])
+    return out
+
+
+def extract_refs(note):
+    """返回该卡片里的 [(文件名, 所在字段名), ...]"""
+    refs = []
+    for field_name, field in (note.get('fields') or {}).items():
+        for m in SOUND_REF_RE.finditer(field.get('value') or ''):
+            refs.append((m.group(1).strip(), field_name))
+    return refs
+
+
+def collect(words=()):
+    """采集一次完整快照，供 audit 与 fix 共用
+
+    为什么要一次性把 names / notes / refs 都抓下来：
+    大小写判断必须拿「磁盘上的真实名字」和「字段里的引用」两边的原始字符串比对，
+    任何一边经过规范化都会掩盖问题。
+    """
+    names = media_names('*')
+    exact_names = set(names)
+    lower_map = {}
+    for name in names:
+        lower_map.setdefault(name.lower(), []).append(name)
+
+    ids, query = find_notes_with_sound()
+    notes = notes_info(ids) if ids else []
+
+    refs = []
+    for note in notes:
+        for ref, field in extract_refs(note):
+            refs.append({
+                'ref': ref,
+                'field': field,
+                'note_id': note.get('noteId'),
+                'model': note.get('modelName', ''),
+            })
+
+    exact, case_only, missing = [], [], []
+    for item in refs:
+        ref = item['ref']
+        if ref in exact_names:
+            exact.append(item)
+        elif ref.lower() in lower_map:
+            # Windows 大小写不敏感：PC 上播放正常，iOS 大小写敏感 → 永远找不到
+            item['actual'] = lower_map[ref.lower()][0]
+            case_only.append(item)
+        else:
+            missing.append(item)
+
+    return {
+        'names': names,
+        'notes': notes,
+        'query': query,
+        'refs': refs,
+        'exact': exact,
+        'case_only': case_only,
+        'missing': missing,
+    }
+
+
+def _print_refs(title, rows, limit=MAX_LIST):
+    print(f'\n{title}: {len(rows)}')
+    for i, row in enumerate(rows):
+        if i >= limit:
+            print(f'  ... 另有 {len(rows) - limit} 条')
+            break
+        print('  ' + row)
+
+
+def audit(words=()):
+    snap = collect(words)
+    names, notes = snap['names'], snap['notes']
+    case_only, missing = snap['case_only'], snap['missing']
+
+    used = {i['ref'] for i in snap['exact']} | {i['actual'] for i in case_only}
+    unused = [n for n in names if n not in used]
+
+    print(f'\n媒体库文件: {len(names)} 个；引用音频的卡片: {len(notes)} 张（查询: {snap["query"]}）')
+    print(f'音频引用: {len(snap["refs"])} 条（来自 {len(notes)} 张卡）')
+    print(f'  精确匹配: {len(snap["exact"])}')
+    print(f'  仅大小写不同: {len(case_only)}')
+    print(f'  媒体库里完全没有: {len(missing)}')
+    print(f'  无卡片引用的媒体文件: {len(unused)}')
+
+    _print_refs('引用只差大小写（Windows 假象，iOS 必挂）', [
+        f'{i["ref"]} → {i["actual"]}  ← note {i["note_id"]} [{i["model"]}.{i["field"]}]'
+        for i in case_only])
+
+    _print_refs('媒体库里完全没有的引用', [
+        f'{i["ref"]}  ← note {i["note_id"]} [{i["model"]}.{i["field"]}]'
+        for i in missing])
+
+    _print_refs('无卡片引用的 _eauto_ 媒体文件（孤儿）', [
+        n for n in sorted(unused) if n.lower().startswith(anki_client.EAUTO_PREFIX.lower())])
+
+    if words:
+        print('\n--- 指定词条 ---')
+        actual_by_lower = {n.lower(): n for n in names}
+        for word in words:
+            canonical = anki_client.word_media_name(word)
+            actual = actual_by_lower.get(canonical.lower())
+            hit = [i for i in snap['refs'] if i['ref'].lower() == canonical.lower()]
+            if actual is None:
+                state = '媒体库里没有这个文件'
+            elif not hit:
+                state = f'文件存在（{actual}），但没有卡片引用'
+            elif all(i['ref'] == actual for i in hit):
+                state = f'引用与文件名一致（{actual}）'
+            else:
+                state = f'引用与文件名大小写不一致，实际文件 {actual}'
+            print(f'  {word}: {canonical} → {state}；被 {len(hit)} 张卡引用')
+
+    return snap
+
+
+# ------------------------------------------------------------
+# 修复：把引用改写成媒体库里真实存在的名字
+def build_plan(snap, words=()):
+    """把「大小写不一致」的引用按卡片聚合成待写字段
+
+    为什么只在字段文本里做精确替换、不重写整段 HTML：
+    notesInfo 拿到的就是字段原文，整段回写会把任何非音频内容也覆盖一遍，
+    将来字段里出现别的动态内容时容易出事；只替换 `[sound:...]` 这一段最安全。
+    """
+    targets = {anki_client.word_media_name(w).lower() for w in words} if words else None
+
+    plan = {}   # note_id -> {'note': note, 'fields': {field: new_value}}
+    mapping = {}  # old_ref -> actual
+    for item in snap['case_only']:
+        ref, actual = item['ref'], item['actual']
+        if targets is not None and ref.lower() not in targets:
+            continue
+        mapping[ref] = actual
+
+    if not mapping:
+        return {}, {}
+
+    by_id = {n['noteId']: n for n in snap['notes']}
+    for item in snap['case_only']:
+        ref = item['ref']
+        if ref not in mapping:
+            continue
+        note = by_id[item['note_id']]
+        field = item['field']
+        old_value = note['fields'][field]['value']
+        new_value = old_value.replace(f'[sound:{ref}]', f'[sound:{mapping[ref]}]')
+        entry = plan.setdefault(item['note_id'], {'note': note, 'fields': {}})
+        entry['fields'][field] = new_value
+
+    return plan, mapping
+
+
+def fix(words=(), apply=False):
+    snap = collect(words)
+    plan, mapping = build_plan(snap, words)
+
+    if not mapping:
+        scope = f'（限定词条: {", ".join(words)}）' if words else ''
+        print(f'没有需要修复的引用{scope}')
+        return 0
+
+    print(f'\n修复计划: {len(mapping)} 个文件名 / {len(plan)} 张卡')
+    for old, new in sorted(mapping.items()):
+        count = sum(1 for i in snap['case_only'] if i['ref'] == old)
+        print(f'  {old} → {new}  ({count} 处引用)')
+
+    if not apply:
+        print('\n[dry-run] 未写入。确认无误后加 --apply 执行。')
+        return 0
+
+    ok, failed = 0, []
+    for note_id, entry in plan.items():
+        try:
+            anki_client._post('updateNoteFields', {
+                'note': {'id': note_id, 'fields': entry['fields']}
+            })
+            ok += 1
+        except RuntimeError as e:
+            failed.append((note_id, e))
+    print(f'\n已更新 {ok} 张卡' + (f'，失败 {len(failed)} 张' if failed else ''))
+    for note_id, e in failed[:10]:
+        print(f'  [FAIL] note {note_id}: {e}')
+
+    # 写后重新采集验证：不能只看「调用没报错」，必须以 Anki 的新状态为准
+    after = collect(words)
+    remain = after['case_only']
+    if words:
+        targets = {anki_client.word_media_name(w).lower() for w in words}
+        remain = [i for i in remain if i['ref'].lower() in targets]
+    print(f'校验: 仍存在大小写不一致的引用 {len(remain)} 条')
+    for i in remain[:10]:
+        print(f'  [仍不一致] {i["ref"]}  ← note {i["note_id"]}')
+    return 1 if (failed or remain) else 0
+
+
+def main():
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
+
+    parser = argparse.ArgumentParser(description='Anki 媒体库审计与引用修复（默认只读）')
+    parser.add_argument('action', nargs='?', default='audit', choices=['audit', 'fix'],
+                        help='audit=只读审计；fix=改写引用（默认 dry-run）')
+    parser.add_argument('words', nargs='*', help='限定词条（可选；留空表示全部）')
+    parser.add_argument('--apply', action='store_true', help='真正写入 Anki（fix 用，不写则只打印计划）')
+    args = parser.parse_args()
+
+    if not anki_client.anki_available():
+        print('Anki 未运行或 AnkiConnect 不可用（启动 Anki 后重试）')
+        return 1
+
+    if args.action == 'audit':
+        audit(args.words)
+        return 0
+    return fix(args.words, apply=args.apply)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

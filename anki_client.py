@@ -21,9 +21,13 @@ ANKI_URL = 'http://localhost:8765'
 # 探测 Anki 是否可用的超时；Anki 启动中/卡死时最多等这么久
 PROBE_TIMEOUT = 2
 
-# 媒体文件统一以 _EAUTO_ 前缀命名（当前代码规范）；
-# 旧版脚本生成过无前缀 <word>.mp3，历史卡片仍引用旧名
-EAUTO_PREFIX = '_EAUTO_'
+# 媒体文件统一以 _eauto_ 前缀命名，且全小写。
+# 为什么不能有大写字母：Anki 把新媒体文件加入媒体库时会把文件名整体小写化，
+# 而 iOS 的文件系统大小写敏感。卡片引用若写成 _EAUTO_xxx.mp3，Windows 上照样
+# 能播（大小写不敏感），iOS 上却永远找不到文件——本地看是「音频不存在」，
+# 同步层面却一切正常，无从自愈。见 docs/adr/0002。
+# 旧版脚本生成过无前缀 <word>.mp3，历史卡片仍引用旧名。
+EAUTO_PREFIX = '_eauto_'
 
 
 def _post(action, params=None, timeout=30):
@@ -93,8 +97,12 @@ def word_media_name(word):
 
 
 def get_mp3_basename(word):
-    """词条对应的音频文件基名（含空格转下划线，与本地缓存一致）"""
-    return word.replace(' ', '_') + '.mp3'
+    """词条对应的音频文件基名（空格转下划线并整体小写）
+
+    必须与 Anki 实际存储的名字逐字符一致：Anki 会把新增媒体名小写化，
+    大小写不同在 iOS 上等价于文件不存在（见 ADR 0002）。
+    """
+    return word.replace(' ', '_').lower() + '.mp3'
 
 
 def ensure_media_file(media_name, local_path):
@@ -102,7 +110,7 @@ def ensure_media_file(media_name, local_path):
 
     返回 True 表示媒体库中现在一定有该文件。
     为什么只探测新命名而不探测旧命名：卡片字段引用的文件名在离线构卡时
-    已固定为 _EAUTO_ 新名，旧名 <word>.mp3 存在与否不影响卡片能否出声——
+    已固定为 _eauto_ 全小写新名，旧名 <word>.mp3 存在与否不影响卡片能否出声——
     新名缺失就补传，探测到旧名也不能跳过（否则新卡引用落空没声音）。
     """
     if media_file_exist(media_name):

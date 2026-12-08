@@ -99,7 +99,7 @@ def refetch_sound_for_word(word, use_youdao):
 
     为什么不用 -S 流程改改参数实现：
     - -S 按 wordlist.yaml 全量处理，无法只针对单个单词
-    - -S 固定上传为 _EAUTO_ 前缀名，而旧版脚本生成的卡片引用的是
+    - -S 固定上传为 _eauto_ 前缀名，而旧版脚本生成的卡片引用的是
       无前缀的 <word>.mp3，同名覆盖不了旧卡，还会留下孤儿文件
     所以这里先探测 Anki 里实际存在的文件名（即卡片正在引用的），
     以同名覆盖上传，卡片无需重建即可生效
@@ -110,14 +110,14 @@ def refetch_sound_for_word(word, use_youdao):
 
     # 探测 Anki 媒体库里已有的文件名（新旧两种命名都可能）
     basename = os.path.basename(prepare.get_mp3_path_for_word(word))
-    candidates = [anki_client.EAUTO_PREFIX + basename, basename]
+    candidates = [anki_client.word_media_name(word), basename]
     targets = [name for name in candidates if anki_client.media_file_exist(name)]
     if targets:
         print(f'Anki 中已有该单词的音频: {targets}，将以同名覆盖')
     else:
         # 没找到：可能是单词还没添加过，或卡片引用了其他文件名。
         # 仍按当前代码的命名规范上传，但明确提示用户核对
-        targets = [anki_client.EAUTO_PREFIX + basename]
+        targets = [anki_client.word_media_name(word)]
         print(f'警告: Anki 媒体库中未找到 {word} 的音频，将上传为 {targets[0]}（请确认卡片是否引用此文件名）')
 
     # 重新下载发音；需要修复发音时多数是有道 TTS 念错，所以默认 gTTS

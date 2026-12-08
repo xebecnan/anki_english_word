@@ -29,7 +29,7 @@ wordlist.yaml ──► 【准备阶段】（无需 Anki，词条级并发）
 ```
 
 1. **准备**：从 `wordlist.yaml` 读取词条，取释义、下载发音、离线构建完整卡片字段
-   （音频引用的媒体文件名是确定性的 `_EAUTO_<word>.mp3`，所以不连 Anki 也能构卡），
+   （音频引用的媒体文件名是确定性的 `_eauto_<word>.mp3`，所以不连 Anki 也能构卡），
    产出存入 `new_info/`。释义与音频齐备即「就绪」
 2. **导入**：Anki 在线时批量搬运就绪词条；Anki 离线时提示就绪数量后正常退出
 3. **一条龙**：默认命令两段都跑——已就绪的词条准备时自动跳过，所以
@@ -157,7 +157,7 @@ Nuclear {{c1::fission}} is a process that releases enormous amounts of energy.
 
 翻译：核裂变是一个释放巨大能量的过程。
 
-[sound:fission.mp3]
+[sound:_eauto_fission.mp3]
 
 - fission：名词，指分裂、裂变（核裂变、细胞分裂），与句子语境完美匹配
 - fissure：名词，指裂缝、裂隙，与 nuclear 搭配不自然（显示为删除线）
@@ -233,7 +233,31 @@ python main.py -r complaint
 python main.py -r complaint --youdao
 ```
 
-程序会自动探测 Anki 媒体库里该单词实际使用的文件名（兼容旧版无前缀的 `<word>.mp3` 和新版的 `_EAUTO_<word>.mp3`）并同名覆盖，完成后 Anki 同步即可在其他设备生效。
+程序会自动探测 Anki 媒体库里该单词实际使用的文件名（兼容旧版无前缀的 `<word>.mp3` 和新版的 `_eauto_<word>.mp3`）并同名覆盖，完成后 Anki 同步即可在其他设备生效。
+
+### 排查其他设备上音频缺失
+
+iOS 这类大小写敏感的设备上，若出现「PC 能播、手机提示音频不存在、反复同步也修不好」，
+通常是卡片引用的文件名与媒体库里的实际文件名大小写不一致：Anki 会把新加入媒体库的文件名
+整体小写化，而卡片里可能仍写着大写前缀（见 `docs/adr/0002`）。这类问题媒体层面没有缺失，
+所以同步永远认为无事可做——用审计命令把两边的真实字符串比一遍：
+
+```bash
+# 只读审计：列出引用与文件名只差大小写的条目、真正缺失的引用、无人引用的孤儿文件
+python media_repair.py audit
+
+# 只看某几个词
+python media_repair.py audit squirm chamomile
+
+# 打印修复计划（默认 dry-run，不写入 Anki）
+python media_repair.py fix
+
+# 确认后真正改写卡片字段
+python media_repair.py fix --apply
+```
+
+修复只改字段文本、不新增/删除/重传音频，写完会自动重跑校验并要求「大小写不一致」为 0，
+所以不需要等媒体重新下载。
 
 ### 命令行参数
 
@@ -280,7 +304,7 @@ python main.py -r complaint --youdao
 正面: 例句
 背面: 例句翻译
 详情: 单词 意思 音标
-音频: [sound:word.mp3]
+音频: [sound:_eauto_<word>.mp3]
 ```
 
 ## 目录结构
@@ -291,6 +315,7 @@ python main.py -r complaint --youdao
 ├── prepare.py                   # 准备阶段（无需 Anki：LLM 释义 + 发音 + 离线构卡）
 ├── import_cards.py              # 导入阶段（需要 Anki：上传音频 + addNote + 归档）
 ├── anki_client.py               # AnkiConnect 客户端封装
+├── media_repair.py              # 媒体库审计与引用修复（大小写不一致排查，见 ADR 0002）
 ├── llm.py                       # LLM 访问模块（配置加载 + OpenAI 兼容客户端）
 ├── GLOSSARY.md                  # 领域术语表（准备/就绪/导入/词条等）
 ├── docs/adr/                    # 架构决策记录
@@ -321,6 +346,10 @@ python main.py -r complaint --youdao
 3. **API 配额**: LLM API 有调用限制，批量处理大量单词时请注意
 
 4. **网络代理**: `config.yaml` 中的 `proxies` 仅用于 Google TTS 等境外服务；LLM API 请求不走代理
+
+5. **媒体文件名必须全小写**: Anki 会把新加入媒体库的文件名整体小写化，而 iOS 大小写敏感。
+   卡片引用若与磁盘文件名大小写不一致，PC 上能播、手机上永远「音频不存在」，且同步不会修复
+   （媒体层面没有缺失）。约定与排查方法见 `docs/adr/0002` 与 `python media_repair.py audit`
 
 ## License
 
