@@ -5,6 +5,8 @@
 /wordlist.yaml
 /config.yaml
 /config.json
+# 媒体维修前的原始文件备份（体积大，可随时重新下载）
+/repairs/
 
 # Python 虚拟环境
 .venv/

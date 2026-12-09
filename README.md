@@ -259,6 +259,19 @@ python media_repair.py fix --apply
 修复只改字段文本、不新增/删除/重传音频，写完会自动重跑校验并要求「大小写不一致」为 0，
 所以不需要等媒体重新下载。
 
+如果 iOS 报的是**播放**错误而不是「找不到」——例如
+`音频播放错误 … Error Domain=NSOSStatusErrorDomain Code=1685348671`（即 `'fmt?'`）——
+说明文件找到了但容器不对，最常见的是 `.mp3` 里装的其实是 WAV。桌面端按内容探测格式所以能播，
+iOS 按扩展名选解码器就会失败（见 `docs/adr/0003`）：
+
+```bash
+# 只读：列出扩展名与内容不符的媒体（实际格式、体积）
+python media_repair.py format
+
+# 转成真 mp3 并同名覆盖（原文件先备份到 repairs/<日期>/）
+python media_repair.py format --apply
+```
+
 ### 命令行参数
 
 | 参数 | 说明 |
@@ -315,7 +328,7 @@ python media_repair.py fix --apply
 ├── prepare.py                   # 准备阶段（无需 Anki：LLM 释义 + 发音 + 离线构卡）
 ├── import_cards.py              # 导入阶段（需要 Anki：上传音频 + addNote + 归档）
 ├── anki_client.py               # AnkiConnect 客户端封装
-├── media_repair.py              # 媒体库审计与引用修复（大小写不一致排查，见 ADR 0002）
+├── media_repair.py              # 媒体库审计、引用修复、容器规范化（见 ADR 0002/0003）
 ├── llm.py                       # LLM 访问模块（配置加载 + OpenAI 兼容客户端）
 ├── GLOSSARY.md                  # 领域术语表（准备/就绪/导入/词条等）
 ├── docs/adr/                    # 架构决策记录
@@ -350,6 +363,10 @@ python media_repair.py fix --apply
 5. **媒体文件名必须全小写**: Anki 会把新加入媒体库的文件名整体小写化，而 iOS 大小写敏感。
    卡片引用若与磁盘文件名大小写不一致，PC 上能播、手机上永远「音频不存在」，且同步不会修复
    （媒体层面没有缺失）。约定与排查方法见 `docs/adr/0002` 与 `python media_repair.py audit`
+
+6. **媒体扩展名必须与内容一致**: iOS 按扩展名选解码器，`.mp3` 里装 WAV 会直接报
+   `'fmt?'`（1685348671），而桌面端按内容探测所以听不出来。用 `python media_repair.py format`
+   排查与修复，见 `docs/adr/0003`
 
 ## License
 

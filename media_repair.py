@@ -12,11 +12,21 @@ Anki 会把新加入媒体库的文件名整体小写化，而本项目离线构
 媒体库目录里真实存在哪些文件名（磁盘）、卡片里真实引用了哪些文件名（字段）。
 不能靠「文件名 = 词条派生」反推，也不能靠 archived/ 里的历史记录。
 
-audit 只读；fix 默认也是只读（打印计划），必须 --apply 才写。
+audit 只读；fix / format 默认也是只读（打印计划），必须 --apply 才写。
+
+另一类同源故障：文件扩展名是 .mp3，内容却是 WAV 等别的容器。桌面端按内容探测
+格式所以能播，iOS 按扩展名选解码器，拿 MP3 解析器解 WAV 数据会报 'fmt?'
+（NSOSStatusErrorDomain 1685348671）。format 动作负责把这类文件转成真 mp3。
 """
 import argparse
+import base64
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 
 import anki_client
 
@@ -274,15 +284,147 @@ def fix(words=(), apply=False):
     return 1 if (failed or remain) else 0
 
 
+# ------------------------------------------------------------
+# 容器规范化：扩展名是 .mp3、内容却是别的格式
+MP3_BITRATE = 64  # kbps；单词发音用 64k 单声道足够，文件从 ~120KB 降到 ~10KB
+
+
+def media_dir():
+    return anki_client._post('getMediaDirPath')
+
+
+def container_of(head):
+    """按文件头判断真实容器；只区分实际遇到过的几种
+
+    为什么不用扩展名：这类故障的全部意义就在于扩展名和内容不一致。
+    """
+    if head[:3] == b'ID3':
+        return 'mp3'
+    # MPEG 帧同步 + Layer III，含 MPEG2/MPEG2.5 的低码率变体（0xF3/0xE3）
+    if len(head) >= 2 and head[0] == 0xFF and head[1] in (0xFB, 0xFA, 0xF3, 0xF2, 0xE3, 0xE2):
+        return 'mp3'
+    if head[:4] == b'RIFF' and head[8:12] == b'WAVE':
+        return 'wav'
+    if head[:4] == b'OggS':
+        return 'ogg'
+    if head[:4] == b'fLaC':
+        return 'flac'
+    if head[:4] == b'\x1a\x45\xdf\xa3':
+        return 'webm'
+    return 'unknown'
+
+
+def scan_containers():
+    """列出所有「扩展名 .mp3 但内容不是 mp3」的媒体文件"""
+    folder = media_dir()
+    rows = []
+    for name in media_names('*.mp3'):
+        path = os.path.join(folder, name)
+        try:
+            with open(path, 'rb') as f:
+                head = f.read(16)
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        kind = container_of(head)
+        if kind != 'mp3':
+            rows.append({'name': name, 'path': path, 'container': kind, 'size': size})
+    return rows
+
+
+def transcode_to_mp3(src_path, dst_path):
+    """用 lame 转码；必须给 lame 一个 .wav 后缀的输入
+
+    lame 是按扩展名选解码器的：直接喂 .mp3 后缀的 WAV 数据，它会把内容当 MPEG 流
+    解析，轻则报 "format changed in MP3 file"，重则吐出几百字节的垃圾 mp3。
+    所以先复制成 .wav 临时文件再喂给它。
+    """
+    fd, tmp_wav = tempfile.mkstemp(suffix='.wav')
+    os.close(fd)
+    try:
+        shutil.copyfile(src_path, tmp_wav)
+        subprocess.run(
+            ['lame', '--silent', '-m', 'm', '-b', str(MP3_BITRATE), tmp_wav, dst_path],
+            check=True,
+        )
+    finally:
+        os.unlink(tmp_wav)
+
+
+def upload_media(name, path):
+    with open(path, 'rb') as f:
+        data = base64.b64encode(f.read()).decode('utf-8')
+    anki_client._post('storeMediaFile', {'filename': name, 'data': data})
+
+
+def normalize(apply=False):
+    rows = scan_containers()
+    if not rows:
+        print('所有 .mp3 的容器都是 mp3，无需处理')
+        return 0
+
+    print(f'\n扩展名与内容不符: {len(rows)} 个')
+    for row in rows:
+        print(f'  {row["name"]:34s} {row["size"]:8d}B  实际={row["container"]}')
+
+    convertible = [r for r in rows if r['container'] == 'wav']
+    others = [r for r in rows if r['container'] != 'wav']
+    if others:
+        print(f'\n[跳过] {len(others)} 个不是 wav，需要人工决定（ogg/flac/webm/未知）')
+    if not convertible:
+        return 1
+
+    if not apply:
+        print(f'\n[dry-run] 将把 {len(convertible)} 个 wav 转成 {MP3_BITRATE}kbps mp3 并同名覆盖。'
+              f'加 --apply 执行。')
+        return 0
+
+    backup_dir = os.path.join('repairs', time.strftime('%Y-%m-%d'))
+    os.makedirs(backup_dir, exist_ok=True)
+
+    ok, failed = 0, []
+    for row in convertible:
+        name, src = row['name'], row['path']
+        shutil.copy2(src, os.path.join(backup_dir, name))
+        fd, tmp = tempfile.mkstemp(suffix='.mp3')
+        os.close(fd)
+        try:
+            transcode_to_mp3(src, tmp)
+            with open(tmp, 'rb') as f:
+                out_head = f.read(16)
+            new_size = os.path.getsize(tmp)
+            # 转码结果必须像话：容器对、体积合理。垃圾输出的典型症状是几百字节
+            if container_of(out_head) != 'mp3' or new_size < 2000:
+                raise RuntimeError(f'转码结果不可信（{new_size}B, {container_of(out_head)}）')
+            upload_media(name, tmp)
+            print(f'  [OK] {name:34s} {row["size"]:8d}B → {new_size:7d}B')
+            ok += 1
+        except (subprocess.CalledProcessError, RuntimeError) as e:
+            print(f'  [FAIL] {name}: {e}')
+            failed.append(name)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    print(f'\n已转码 {ok} 个，失败 {len(failed)} 个；原文件备份在 {backup_dir}/')
+
+    # 写后复验：仍以磁盘真实内容为准
+    remain = scan_containers()
+    print(f'校验: 仍是非 mp3 容器的 {len(remain)} 个')
+    for row in remain:
+        print(f'  [仍不符] {row["name"]} ({row["container"]})')
+    return 1 if (failed or remain) else 0
+
+
 def main():
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
 
-    parser = argparse.ArgumentParser(description='Anki 媒体库审计与引用修复（默认只读）')
-    parser.add_argument('action', nargs='?', default='audit', choices=['audit', 'fix'],
-                        help='audit=只读审计；fix=改写引用（默认 dry-run）')
+    parser = argparse.ArgumentParser(description='Anki 媒体库审计与修复（默认只读）')
+    parser.add_argument('action', nargs='?', default='audit', choices=['audit', 'fix', 'format'],
+                        help='audit=只读审计；fix=改写引用；format=转码非 mp3 容器（后两者默认 dry-run）')
     parser.add_argument('words', nargs='*', help='限定词条（可选；留空表示全部）')
-    parser.add_argument('--apply', action='store_true', help='真正写入 Anki（fix 用，不写则只打印计划）')
+    parser.add_argument('--apply', action='store_true', help='真正写入 Anki（不写则只打印计划）')
     args = parser.parse_args()
 
     if not anki_client.anki_available():
@@ -292,6 +434,8 @@ def main():
     if args.action == 'audit':
         audit(args.words)
         return 0
+    if args.action == 'format':
+        return normalize(apply=args.apply)
     return fix(args.words, apply=args.apply)
 
 

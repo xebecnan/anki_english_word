@@ -329,6 +329,41 @@ def get_pronunciation_mp3(word):
     return None
 
 
+GOOGLE_TTS_URL = 'https://translate.google.com/translate_tts'
+
+# Google TTS 产出的帧头：0xFFF3/0xFFF2 是 MPEG2 Layer III，0xFFE3/0xFFE2 是 MPEG2.5
+_MP3_HEADS = (b'\xff\xfb', b'\xff\xfa', b'\xff\xf3', b'\xff\xf2', b'\xff\xe3', b'\xff\xe2')
+
+
+def download_google_tts(word, lang, filepath, attempts=3):
+    """gTTS 库失败时的兜底：直接请求 Google Translate 的老 TTS 接口
+
+    为什么要兜底：gTTS 走的是 batchexecute 接口，在部分网络/代理下会
+    SSL 中断（UNEXPECTED_EOF_WHILE_READING），而同一网络里 translate_tts
+    老接口通常可用；两者产出的都是 24kHz 单声道 mp3，对卡片没有区别。
+    用帧头校验响应，避免把 HTML 错误页当成音频写进媒体库。
+    """
+    params = {'ie': 'UTF-8', 'q': word, 'tl': lang, 'client': 'tw-ob'}
+    headers = {'User-Agent': 'Mozilla/5.0'}
+    # 显式带上配置里的代理：不传的话 requests 会直连，在没有直连能力的网络里
+    # 会一直卡到超时（gTTS 靠环境变量拿代理，这里不能依赖那个时序）
+    proxy_kwargs = {'proxies': PROXIES} if PROXIES else {}
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(2 ** attempt)
+        try:
+            resp = requests.get(GOOGLE_TTS_URL, params=params, headers=headers,
+                                timeout=30, **proxy_kwargs)
+            if resp.ok and resp.content[:2] in _MP3_HEADS:
+                with open(filepath, 'wb') as f:
+                    f.write(resp.content)
+                return True
+            print(f'Google TTS 返回异常: status={resp.status_code} body={resp.content[:40]!r}')
+        except Exception as e:
+            print(f'Google TTS 请求失败: {e}')
+    return False
+
+
 def download_mp3_for_word(word, lang, use_google_sound):
     print(f'fetching MP3: {word}')
     filepath = get_mp3_path_for_word(word)
@@ -359,7 +394,13 @@ def download_mp3_for_word(word, lang, use_google_sound):
             os.environ['HTTP_PROXY'] = PROXIES['http']
             os.environ['HTTPS_PROXY'] = PROXIES.get('https') or PROXIES['http']
         try:
-            gTTS(text=word, lang=lang, slow=False).save(filepath)
+            try:
+                gTTS(text=word, lang=lang, slow=False).save(filepath)
+            except Exception as e:
+                # gTTS 的 batchexecute 接口会间歇性 SSL 中断；老接口通常还能用
+                print(f'gTTS 失败（{e}），改试 Google Translate TTS 接口')
+                if not download_google_tts(word, lang, filepath):
+                    raise
         finally:
             if use_proxy:
                 del os.environ['HTTP_PROXY']
