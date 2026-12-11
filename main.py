@@ -109,9 +109,14 @@ def refetch_sound_for_word(word, use_youdao):
     lang = prepare.find_word_lang(word)
 
     # 探测 Anki 媒体库里已有的文件名（新旧两种命名都可能）
+    # 必须大小写不敏感地匹配：历史文件里还有大量 `_EAUTO_` 大写前缀的存量
+    # （见 docs/adr/0002），严格按候选名探测会漏掉它们，结果是「同名覆盖」落空，
+    # 卡片仍旧引用旧音频，看起来就像命令跑成功但发音没变。
     basename = os.path.basename(prepare.get_mp3_path_for_word(word))
     candidates = [anki_client.word_media_name(word), basename]
-    targets = [name for name in candidates if anki_client.media_file_exist(name)]
+    existing = anki_client._post('getMediaFilesNames', {'pattern': '*'}) or []
+    actual_by_lower = {name.lower(): name for name in existing}
+    targets = [actual_by_lower[c.lower()] for c in candidates if c.lower() in actual_by_lower]
     if targets:
         print(f'Anki 中已有该单词的音频: {targets}，将以同名覆盖')
     else:
